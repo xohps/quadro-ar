@@ -29,6 +29,7 @@ let ar;
 let stopAR; // halts MindAR at whatever stage it is, once startAR has begun
 let overlay;
 let sync; // shows the camera frame the tracking measured, in step with the overlay
+let syncWanted = CONFIG.sync.enabled; // with ?debug, touching the panel switches this
 let video;
 let audio;
 let karaoke;
@@ -273,6 +274,17 @@ function fail({ title, text, hint = '', detail = '' }) {
 
 const IN_APP = /FBAN|FBOC|Instagram|WhatsApp|Line\/|MicroMessenger|Twitter|; wv[;,)]/i.test(navigator.userAgent);
 const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+// What the phone is and what browser it runs, short enough for one line of the diagnostics panel.
+function deviceName() {
+  const agent = navigator.userAgent;
+  const version = agent.match(/(?:Chrome|CriOS|Firefox|FxiOS|EdgA|Edg|SamsungBrowser)\/(\d+)/);
+  const system = IOS
+    ? `iOS ${agent.match(/OS (\d+[_\d]*)/)?.[1].replace(/_/g, '.') ?? ''}`
+    : `Android ${agent.match(/Android ([\d.]+)/)?.[1] ?? ''}`;
+  const model = IOS ? (agent.match(/(iPhone|iPad|iPod)/)?.[1] ?? 'iPad') : agent.match(/Android [\d.]+; ([^;)]+)/)?.[1];
+  const browser = version ? version[0] : agent.includes('Safari') ? 'Safari' : '?';
+  return `${[model, system.trim()].filter(Boolean).join(' · ')} · ${browser}`;
+}
 const OPEN_IN_BROWSER = IOS
   ? 'Se você abriu o link dentro do Instagram, WhatsApp ou Facebook, toque em ⋯ ou em Compartilhar e escolha “Abrir no Safari”.'
   : 'Se você abriu o link dentro de outro aplicativo, toque no menu ⋮ e escolha “Abrir no navegador”.';
@@ -414,18 +426,31 @@ async function startExperience(arModule, loaded) {
   }
 
   // From here on the camera picture on screen is the frame the tracking measured, so that the
-  // overlay holds still on the print while the phone moves. Where the browser cannot do
-  // that, or it is switched off, the live video shows as before.
-  try {
-    sync = CONFIG.sync.enabled ? createSync({ video: ar.video, controller: ar.controller, container: ui.camera, hold: CONFIG.sync.hold }) : null;
-  } catch (error) {
-    sync = null;
-    warnings.push(`A câmera não pôde ser mostrada em passo com a animação: ${String(error?.message || error)}`);
-  }
+  // overlay holds still on the print while the phone moves. Where it is switched off, the live
+  // video shows as before.
+  startSync();
 
   state.phase = 'running';
   updateHint();
   ar.renderer.setAnimationLoop(frame);
+}
+
+function startSync() {
+  sync = null;
+  if (!ar || !syncWanted) return;
+  try {
+    sync = createSync({ video: ar.video, controller: ar.controller, container: ui.camera, hold: CONFIG.sync.hold });
+  } catch (error) {
+    warnings.push(`A câmera não pôde ser mostrada em passo com a animação: ${String(error?.message || error)}`);
+  }
+}
+
+// With ?debug, to compare the two ways of showing the camera side by side: touching the panel
+// switches between them.
+function switchSync() {
+  sync?.stop();
+  syncWanted = !syncWanted;
+  startSync();
 }
 
 // ---------------------------------------------------------------- every frame
@@ -570,10 +595,16 @@ function createDebug() {
   const panel = document.createElement('pre');
   panel.id = 'debug';
   panel.hidden = true; // stays out of the way until it has something to say
+  // Touching the panel goes from the camera in step with the overlay to the live camera, and back.
+  panel.addEventListener('click', switchSync);
   document.body.append(panel);
   let frames = 0;
   let fps = 0;
   let since = 0;
+  // How many camera frames a second the tracking measured, and the page showed, over the last
+  // window; 0 while the camera is not in step.
+  const pace = { taken: 0, shown: 0 };
+  let counted = null; // the counts when the last window closed
 
   window.__ar = {
     start: () => ui.start.click(),
@@ -592,7 +623,9 @@ function createDebug() {
         sure: ar.controller.trackingStates[0].isTracking,
         misses: ar.controller.trackingStates[0].trackMiss,
       },
-      sync: sync && { active: sync.active, taken: sync.taken, measured: sync.measured },
+      sync: sync && { active: sync.active, taken: sync.taken, measured: sync.measured, lag: sync.lag, pace },
+      camera: ar?.video && { width: ar.video.videoWidth, height: ar.video.videoHeight },
+      browser: deviceName(),
       audio: audio && {
         time: +audio.currentTime.toFixed(2), paused: audio.paused, muted: audio.muted,
         ready: audio.readyState, network: audio.networkState, error: audio.error?.code ?? null,
@@ -640,15 +673,30 @@ function createDebug() {
         return;
       }
       if (now - since < 500) return;
+      const seconds = (now - since) / 1000;
       fps = Math.round((frames * 1000) / (now - since));
       frames = 0;
       since = now;
       const s = window.__ar.state();
+      if (s.sync) {
+        if (counted) {
+          pace.taken = Math.round((s.sync.taken - counted.taken) / seconds);
+          pace.shown = Math.round((s.sync.measured - counted.measured) / seconds);
+        }
+        counted = { taken: s.sync.taken, measured: s.sync.measured };
+      } else {
+        pace.taken = pace.shown = 0;
+        counted = null;
+      }
       panel.hidden = false;
       panel.textContent = `${s.phase} tracking=${s.tracking} music=${s.music} fps=${fps}\n`
+        + `${s.browser}\n`
+        + `camera ${s.camera ? `${s.camera.width}x${s.camera.height}` : '-'} · ${syncWanted ? 'em passo' : 'ao vivo'}`
+        + `${s.sync ? ` · medidos ${pace.taken}/s · atraso ${s.sync.lag}ms` : ''} · toque: alternar\n`
         + `video ${JSON.stringify(s.video)}\noverlay ${JSON.stringify(s.overlay)}\naudio ${JSON.stringify(s.audio)}\n`
         + `button ${JSON.stringify(s.playButton)}\nlyrics #${s.lineIndex} ${JSON.stringify((s.line ?? '').trim())}\n`
-        + `picture ${JSON.stringify(s.sync)}\n`
+        + `picture ${JSON.stringify(s.sync && { active: s.sync.active, taken: s.sync.taken, shown: s.sync.measured, shownPerSecond: pace.shown })}\n`
+        + `track ${JSON.stringify(s.track)}\n`
         + `events ${s.audioEvents.join(' ')}\n`
         + (Object.keys(s.faults).length ? `faults ${JSON.stringify(s.faults)}\n` : '')
         + warnings.join('\n');

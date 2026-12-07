@@ -4,14 +4,16 @@
 // by the time the measurement reaches the screen the camera is showing a newer one. While the
 // phone moves, the overlay is then drawn where the print was an instant ago: it slides over
 // the print, and with a hand that trembles, it trembles twice as much. Nothing here can make
-// the tracking faster, but the picture can wait for it. Every frame the tracking measures is
-// kept and shown once its measurement is in, together with all that is drawn from it. The
-// whole view then lags the camera by the tracking's own delay, but holds still on the print.
+// the tracking faster, but the picture can wait for it. Each time the tracking is about to
+// measure, it is handed a copy of what the camera shows at that very moment instead of the
+// live video, and that copy goes on screen once its measurement is in, together with all that
+// is drawn from it. The whole view then lags the camera by the tracking's own delay, but holds
+// still on the print.
 //
-// This sits on two hooks of the MindAR controller: the loader it draws each frame with, which
-// is handed the newest camera frame instead of the live video; and its update callback, whose
-// "processDone" says that the measurement of that frame is in. Should the camera go quiet,
-// this steps back until it speaks again, and the live video shows as before.
+// This sits on two hooks of the MindAR controller: the loader it draws each frame with, and
+// its update callback, whose "processDone" says that the measurement of that frame is in.
+// Should the camera take another shape or fall quiet, this steps back until it is itself
+// again, and the live video shows as before.
 import * as THREE from 'three';
 
 // Which part of a frame fills a view: as "object-fit: cover" would, scaled until nothing is
@@ -69,7 +71,7 @@ const FRAGMENT = /* glsl */ `
   }
 `;
 
-const SILENCE = 1500; // ms without a frame from the camera before this gives up
+const SILENCE = 1500; // ms without a measured frame on screen before this gives up
 
 // True when a picture holds no light at all where the print should be.
 const blank = (context) => {
@@ -81,12 +83,12 @@ const blank = (context) => {
 };
 
 // Needs the camera's video element (playing), the controller that measures it, and the
-// element the camera fills. Returns null when the browser cannot tell frames apart, and then
-// the page carries on with the live video.
+// element the camera fills. Returns null when there is no camera picture to speak of yet, and
+// then the page carries on with the live video.
 export function createSync({ video, controller, container, hold = true }) {
   const width = video.videoWidth;
   const height = video.videoHeight;
-  if (!width || typeof video.requestVideoFrameCallback !== 'function' || typeof controller?.inputLoader?.loadInput !== 'function') {
+  if (!width || typeof controller?.inputLoader?.loadInput !== 'function') {
     return null;
   }
 
@@ -94,11 +96,10 @@ export function createSync({ video, controller, container, hold = true }) {
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
-    // Kept in memory rather than on the graphics card: these are copied from and read by
-    // the tracking, and going back and forth to the card for that costs more than it saves.
+    // Kept in memory rather than on the graphics card: these are copied from and read by the
+    // tracking, and going back and forth to the card for that costs more than it saves.
     return [canvas, canvas.getContext('2d', { willReadFrequently: true })];
   };
-  const [latest, latestContext] = surface(); // the newest frame the camera delivered
   const [held, heldContext] = surface(); // the frame being measured
   const [shown, shownContext] = surface(); // the frame on screen
   const texture = new THREE.CanvasTexture(shown);
@@ -115,42 +116,20 @@ export function createSync({ video, controller, container, hold = true }) {
   const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   scene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material));
 
-  let delivered = 0; // frames the camera has delivered
   let taken = 0; // frames handed to the tracking
-  let measured = 0; // frames shown, one for each measurement
-  let lastDelivery = performance.now();
-  // Whether the live video is what shows, and what the tracking reads. It is so until the
-  // first frame is measured, for as long as the camera has another shape, and after the camera
-  // has gone quiet: the page then carries on as it would without all this, until frames come.
+  let measured = 0; // frames measured, one for each put on screen
+  let takenAt = 0; // when the frame being measured was taken
+  let lag = 0; // how long a frame takes from the tracking's hands to the screen, in ms, smoothed
+  let lit = false; // a frame with some light in it has been seen
+  let lastShow = performance.now(); // when a frame of ours last went on screen
+  // Whether the live video is what shows. It is so until the first frame is measured, for as
+  // long as the camera has another shape, and after no frame has come for a while (the page
+  // was away, or the camera fell quiet): the page then carries on as it would without all
+  // this, until a frame is measured again.
   let stale = false;
   let shownFrom = 0; // the first measurement whose frame may show; moved on after every gap
   let stopped = false;
   let drawing = false; // whether the last frame drawn had the measured picture under it
-
-  const onFrame = () => {
-    // The camera has another shape, as when the phone is turned: none of this fits it.
-    if (video.videoWidth !== width || video.videoHeight !== height) {
-      stale = true;
-    } else {
-      const now = performance.now();
-      latestContext.drawImage(video, 0, 0, width, height);
-      // The first frame can come up empty, before the camera has really started: that is no frame.
-      if (delivered || !blank(latestContext)) {
-        // Frames have come again after a gap. Meanwhile the live video showed, or the page was
-        // away: whatever was measured before is not what is on screen, and nothing of ours
-        // shows until a frame from now on has been measured.
-        if (stale || now - lastDelivery > SILENCE) shownFrom = measured;
-        stale = false;
-        delivered++;
-        lastDelivery = now;
-      }
-    }
-    request();
-  };
-  const request = () => {
-    if (!stopped) video.requestVideoFrameCallback(onFrame);
-  };
-  request();
 
   // The tracking keeps its last measurement and goes on showing it for the few frames it
   // takes to lose its footing altogether. Hold the picture there too, and only there.
@@ -158,25 +137,42 @@ export function createSync({ video, controller, container, hold = true }) {
     const target = controller.trackingStates?.[0];
     return !hold || !target?.showing || target.isTracking;
   };
+  const fits = () => video.videoWidth === width && video.videoHeight === height;
   const stepAside = interpose(controller, {
     settled,
     take: () => {
-      if (!delivered || stale) return null;
-      // The newest frame there is, for the measurement that is about to start.
-      heldContext.drawImage(latest, 0, 0);
+      // The camera has another shape, as when the phone is turned: none of this fits it, and
+      // the tracking reads the live video.
+      if (!fits()) {
+        stale = true;
+        return null;
+      }
+      // What the camera shows at this very moment, for the measurement that is about to start.
+      heldContext.drawImage(video, 0, 0, width, height);
       taken++;
+      takenAt = performance.now();
       return held;
     },
     give: () => {
+      // The first frames can come up empty, before the camera has really started: those are
+      // measured like any other, but not shown, and the live video stands in.
+      if (!lit && blank(heldContext)) return;
+      lit = true;
+      // A frame has come again after a gap. Meanwhile the live video showed, or the page was
+      // away: nothing measured before this moment is what is on screen, only this and later.
+      if (stale) shownFrom = measured;
+      stale = false;
       shownContext.drawImage(held, 0, 0);
       texture.needsUpdate = true;
       measured++;
+      const now = performance.now();
+      lag += (now - takenAt - lag) * 0.1;
+      lastShow = now;
     },
   });
 
   return {
-    latest, // for tools that ask which frame the camera is on
-    shown, // and which one the page is showing
+    shown, // the frame the page is showing; for tools that ask which one that is
     get active() {
       return drawing;
     },
@@ -186,6 +182,9 @@ export function createSync({ video, controller, container, hold = true }) {
     get taken() {
       return taken;
     },
+    get lag() {
+      return Math.round(lag);
+    },
     // Draws the measured frame under everything. False when there is none to draw, and the
     // live video should show instead.
     draw(renderer) {
@@ -193,8 +192,9 @@ export function createSync({ video, controller, container, hold = true }) {
         drawing = false;
         return false;
       }
+      if (!fits()) stale = true;
       // A camera that has gone quiet is left to speak for itself until it speaks again.
-      if (performance.now() - lastDelivery > SILENCE) stale = true;
+      if (performance.now() - lastShow > SILENCE) stale = true;
       drawing = !stale && measured > shownFrom;
       if (!drawing) return false;
       const place = cover(width, height, container.clientWidth, container.clientHeight);
@@ -205,6 +205,7 @@ export function createSync({ video, controller, container, hold = true }) {
     },
     stop() {
       stopped = true;
+      drawing = false;
       stepAside();
       material.dispose();
       texture.dispose();

@@ -190,11 +190,13 @@ body[data-music="playing"] .icon-pause { display: block; }
   .word.sung, .word.active { color: var(--accent); }
 }
 
-/* ---- diagnostics, only with ?debug in the address */
+/* ---- diagnostics, only with ?debug in the address. Touching the panel switches between the
+   camera in step with the animation and the live camera. */
 #debug {
-  position: fixed; left: 8px; top: 8px; z-index: 9; margin: 0; max-width: 62vw; padding: 8px 10px;
+  position: fixed; left: 8px; top: 8px; z-index: 9; margin: 0; max-width: min(92vw, 640px); padding: 8px 10px;
   background: rgba(0, 0, 0, 0.72); color: #b8f5c0; font: 11px/1.45 var(--type); white-space: pre-wrap;
-  pointer-events: none;
+  overflow-wrap: anywhere;
+  pointer-events: auto; cursor: pointer;
 }
 
 @media (prefers-reduced-motion: reduce) {
