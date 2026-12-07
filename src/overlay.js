@@ -3,6 +3,8 @@
 // The video is invisible until it plays, so between loops the person sees the real print
 // through the camera. Its first frame should be the printed image itself: the fade in is
 // then just the picture coming to life, and the fade out a soft return to the still print.
+// When the print is lost instead, the video gives way quickly: what it shows by then can be
+// far from the print, and there is nothing to fade into.
 import * as THREE from 'three';
 
 const VERTEX = /* glsl */ `
@@ -32,7 +34,7 @@ const FRAGMENT = /* glsl */ `
   }
 `;
 
-export function createOverlay({ video, aspect, maskUrl, feather = 0, fade = 0.7, loopPause = 2, onBlocked }) {
+export function createOverlay({ video, aspect, maskUrl, feather = 0, fade = 0.7, loopPause = 2, lostFade = 0.2, onBlocked }) {
   const uniforms = {
     uVideo: { value: null },
     uMask: { value: null },
@@ -60,6 +62,7 @@ export function createOverlay({ video, aspect, maskUrl, feather = 0, fade = 0.7,
 
   let shown = false;
   let opacity = 0;
+  let leaving = false; // the print was lost: give way at once, but without a cut
   let replayIn = 0; // seconds until the video starts over after ending
 
   const play = () => video.play().catch(() => {
@@ -76,7 +79,11 @@ export function createOverlay({ video, aspect, maskUrl, feather = 0, fade = 0.7,
     // Nothing is drawn before a frame exists, or the plane would come up black.
     const ready = video.readyState >= 2 && !video.ended;
     const target = shown && ready ? 1 : 0;
-    opacity += Math.sign(target - opacity) * Math.min(Math.abs(target - opacity), fade > 0 ? dt / fade : 1);
+    // Lost, the video may be showing something quite unlike the print: a cut would be a
+    // jump, so it gives way quickly rather than at once.
+    const seconds = leaving ? lostFade : fade;
+    opacity += Math.sign(target - opacity) * Math.min(Math.abs(target - opacity), seconds > 0 ? dt / seconds : 1);
+    if (opacity === 0) leaving = false;
     uniforms.uOpacity.value = opacity;
 
     if (replayIn > 0) {
@@ -90,7 +97,8 @@ export function createOverlay({ video, aspect, maskUrl, feather = 0, fade = 0.7,
 
   return {
     mesh,
-    // Called every time the print is found; the video restarts from its first frame.
+    // Called every time the print is found; the video restarts from its first frame, which
+    // is the print itself, so that it comes in out of the still picture.
     start() {
       shown = true;
       replayIn = 0;
@@ -100,7 +108,7 @@ export function createOverlay({ video, aspect, maskUrl, feather = 0, fade = 0.7,
     stop() {
       shown = false;
       replayIn = 0;
-      opacity = 0;
+      leaving = true;
       video.pause();
     },
     update,

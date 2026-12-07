@@ -3,6 +3,7 @@ import CONFIG from './config.js';
 import { createKaraoke } from './karaoke.js';
 import { createInfoButton } from './info.js';
 import { createOverlay } from './overlay.js';
+import { createSync } from './sync.js';
 import { alignTranslation, parseLrc } from './lyrics.js';
 
 const DEBUG = new URLSearchParams(location.search).has('debug');
@@ -18,7 +19,7 @@ const ui = {
   intro: $('intro'), start: $('start'), progress: $('progress'),
   error: $('error'), errorTitle: $('error-title'), errorText: $('error-text'), errorHint: $('error-hint'), retry: $('retry'),
   hint: $('hint'), hintTitle: $('hint-title'), hintText: $('hint-text'),
-  play: $('play'),
+  playSpot: $('play-spot'), play: $('play'), playHint: $('play-hint'),
   lyrics: $('lyrics'), toggle: $('toggle'),
 };
 
@@ -27,6 +28,7 @@ const warnings = []; // things worth knowing but not worth stopping for
 let ar;
 let stopAR; // halts MindAR at whatever stage it is, once startAR has begun
 let overlay;
+let sync; // shows the camera frame the tracking measured, in step with the overlay
 let video;
 let audio;
 let karaoke;
@@ -252,6 +254,8 @@ function setMusic(music) {
 function fail({ title, text, hint = '', detail = '' }) {
   state.phase = 'error';
   // Stop tracking too, or the camera keeps running behind the error screen.
+  sync?.stop();
+  sync = null;
   stopAR?.();
   stopAR = null;
   ar = null;
@@ -372,7 +376,7 @@ async function startExperience(arModule, loaded) {
       onLost: () => {
         state.tracking = false;
         overlay?.stop();
-        hide(ui.play);
+        hide(ui.playSpot);
         playButtonAt = null;
         updateHint();
       },
@@ -391,6 +395,7 @@ async function startExperience(arModule, loaded) {
         maskUrl: loaded.mask,
         feather: CONFIG.animation.feather,
         fade: CONFIG.animation.fade,
+        lostFade: CONFIG.animation.lostFade,
         loopPause: CONFIG.animation.loopPause,
         onBlocked: () => warnings.push('O navegador recusou tocar o vídeo sem um toque do usuário.'),
       });
@@ -406,6 +411,16 @@ async function startExperience(arModule, loaded) {
       const message = `O vídeo tem proporção ${video.videoWidth}×${video.videoHeight}, diferente da imagem impressa (${(target * 100).toFixed(0)}:100). Ele será esticado sobre o quadro.`;
       if (Math.abs(ratio - target) > target * 0.02) console.warn(message);
     });
+  }
+
+  // From here on the camera picture on screen is the frame the tracking measured, so that the
+  // overlay holds still on the print while the phone moves. Where the browser cannot do
+  // that, or it is switched off, the live video shows as before.
+  try {
+    sync = CONFIG.sync.enabled ? createSync({ video: ar.video, controller: ar.controller, container: ui.camera, hold: CONFIG.sync.hold }) : null;
+  } catch (error) {
+    sync = null;
+    warnings.push(`A câmera não pôde ser mostrada em passo com a animação: ${String(error?.message || error)}`);
   }
 
   state.phase = 'running';
@@ -433,27 +448,103 @@ function frame(now) {
   lastFrame = now;
 
   guard('overlay', () => overlay?.update(dt));
-  guard('drawing', () => ar.renderer.render(ar.scene, ar.camera));
+  guard('drawing', () => {
+    // The measured camera frame goes under everything. When there is none, the canvas is
+    // cleared and the live video shows through it.
+    ar.renderer.autoClear = !sync?.draw(ar.renderer);
+    ar.renderer.render(ar.scene, ar.camera);
+  });
   guard('button', placePlayButton);
   guard('lyrics', () => {
     if (karaoke && !audio.paused) karaoke.update(songTime());
   });
+  if (recording) sampleFrame();
   debug?.tick(now);
 }
 
+// For tools/motion.mjs, which measures how steadily the overlay follows a print that moves.
+// Every other frame it notes where the overlay was drawn, and which camera frame was on
+// screen at that moment: the clip it uses numbers its frames in a strip of black and white
+// squares along the top edge of the picture, one square per bit of the frame's number.
+let recording = null;
+
+function sampleFrame() {
+  const cam = ar?.video;
+  if (!cam?.videoWidth || ++recording.count % 2) return;
+  // The number of the camera frame that is live, and of the one the page is showing.
+  const live = frameNumber(cam);
+  const frame = sync?.active ? frameNumber(sync.shown) : live;
+  const s = window.__ar.state();
+  recording.samples.push({
+    at: Math.round(performance.now()),
+    frame,
+    live,
+    corners: window.__ar.corners(),
+    tracking: s.tracking,
+    opacity: s.overlay?.opacity ?? 0,
+    button: s.playButton?.size ?? null,
+    video: s.video?.time ?? null,
+    measured: s.sync?.taken ?? 0, // how many camera frames the tracking has been handed so far
+  });
+}
+
+// Reads a picture's frame number from the strip along its top edge: sixteen black or white
+// squares, starting one square in, the first one holding the lowest bit.
+function frameNumber(picture) {
+  const side = picture.videoWidth ? picture.videoWidth / 80 : picture.width / 80;
+  const width = Math.round(34 * side);
+  const height = Math.round(3 * side);
+  if (recording.canvas.width !== width) {
+    recording.canvas.width = width;
+    recording.canvas.height = height;
+  }
+  const context = recording.canvas.getContext('2d', { willReadFrequently: true });
+  context.drawImage(picture, 0, 0, width, height, 0, 0, width, height);
+  const half = Math.max(1, Math.round(side / 2));
+  let frame = 0;
+  for (let bit = 0; bit < 16; bit++) {
+    const square = context.getImageData(Math.round((2 * bit + 1.5) * side), Math.round(1.5 * side), half, half).data;
+    let light = 0;
+    for (let i = 0; i < square.length; i += 4) light += square[i];
+    if (light / (square.length / 4) > 127) frame |= 1 << bit;
+  }
+  return frame;
+}
+
+// The button is drawn 64px wide, with a ring that reaches 3px beyond it.
+const PLAY_DRAWN = 70;
+let labelWidth = 0; // how wide "Toque para ouvir" is, once measured
+
 function placePlayButton() {
   // Without a song there is nothing for the button to do.
-  if (!state.tracking || !audio) return hide(ui.play);
-  const point = ar.toScreen(CONFIG.playButton.u, CONFIG.playButton.v);
-  if (point.behind) return hide(ui.play);
+  if (!state.tracking || !audio) return hide(ui.playSpot);
+  const { u, v, w, h } = CONFIG.playButton;
+  // The four corners of the button's place on the print, in page pixels.
+  const corners = [[u - w / 2, v - h / 2], [u + w / 2, v - h / 2], [u + w / 2, v + h / 2], [u - w / 2, v + h / 2]]
+    .map(([x, y]) => ar.toScreen(x, y));
+  if (corners.some((corner) => corner.behind)) return hide(ui.playSpot);
+  const [leftTop, rightTop, , leftBottom] = corners;
+  // As wide as the shorter side of that place, seen from here.
+  const size = clamp(Math.min(Math.hypot(rightTop.x - leftTop.x, rightTop.y - leftTop.y),
+    Math.hypot(leftBottom.x - leftTop.x, leftBottom.y - leftTop.y)), 10, 96);
   // Keep it on screen even when the print is only partly in view.
-  const margin = ui.play.offsetWidth / 2 + 10;
+  const margin = size / 2 + 10;
+  const middle = (axis) => corners.reduce((sum, corner) => sum + corner[axis], 0) / 4;
   playButtonAt = {
-    x: clamp(point.x, margin, ui.camera.clientWidth - margin),
-    y: clamp(point.y, margin, ui.camera.clientHeight - margin),
+    x: clamp(middle('x'), margin, ui.camera.clientWidth - margin),
+    y: clamp(middle('y'), margin, ui.camera.clientHeight - margin),
+    size,
   };
-  ui.play.style.transform = `translate(${playButtonAt.x.toFixed(1)}px, ${playButtonAt.y.toFixed(1)}px) translate(-50%, -50%)`;
-  show(ui.play);
+  ui.playSpot.style.transform = `translate(${playButtonAt.x.toFixed(1)}px, ${playButtonAt.y.toFixed(1)}px)`;
+  ui.playSpot.style.setProperty('--below', `${(size / 2 + 10).toFixed(1)}px`);
+  ui.play.style.setProperty('--scale', (size / PLAY_DRAWN).toFixed(3));
+  show(ui.playSpot);
+  // The label under the button is far wider than the button, and the code sits near the edge
+  // of the print: slide the label along so that it stays on screen.
+  labelWidth ||= ui.playHint.offsetWidth;
+  const reach = labelWidth / 2 + 8;
+  const slide = Math.min(0, ui.camera.clientWidth - reach - playButtonAt.x) + Math.max(0, reach - playButtonAt.x);
+  ui.playSpot.style.setProperty('--nudge', `${slide.toFixed(1)}px`);
 }
 
 // ---------------------------------------------------------------- music
@@ -494,6 +585,14 @@ function createDebug() {
       ...state,
       warnings,
       video: video && { time: +video.currentTime.toFixed(2), paused: video.paused, ready: video.readyState, width: video.videoWidth, height: video.videoHeight },
+      // What the tracking says of itself: whether it is showing the print, whether its last
+      // measurement was a sure one, and how long it has been unsure.
+      track: ar?.controller.trackingStates?.[0] && {
+        showing: ar.controller.trackingStates[0].showing,
+        sure: ar.controller.trackingStates[0].isTracking,
+        misses: ar.controller.trackingStates[0].trackMiss,
+      },
+      sync: sync && { active: sync.active, taken: sync.taken, measured: sync.measured },
       audio: audio && {
         time: +audio.currentTime.toFixed(2), paused: audio.paused, muted: audio.muted,
         ready: audio.readyState, network: audio.networkState, error: audio.error?.code ?? null,
@@ -503,8 +602,8 @@ function createDebug() {
       audioEvents,
       faults,
       overlay: overlay && { opacity: +overlay.opacity.toFixed(2), masked: overlay.masked },
-      playButton: playButtonAt && { x: +playButtonAt.x.toFixed(1), y: +playButtonAt.y.toFixed(1) },
-      playButtonVisible: !ui.play.classList.contains('hidden'),
+      playButton: playButtonAt && { x: +playButtonAt.x.toFixed(1), y: +playButtonAt.y.toFixed(1), size: +playButtonAt.size.toFixed(1) },
+      playButtonVisible: !ui.playSpot.classList.contains('hidden'),
       hintVisible: !ui.hint.classList.contains('hidden'),
       lyricsVisible: !ui.lyrics.classList.contains('hidden'),
       line: ui.lyrics.querySelector('.base')?.textContent ?? ui.lyrics.querySelector('.note')?.textContent ?? null,
@@ -518,7 +617,7 @@ function createDebug() {
       languages: [...ui.lyrics.querySelectorAll('.language button')].map((button) => button.dataset.lang),
       fps,
     }),
-    // Page pixels of the overlay's corners: top-left, top-right, bottom-right, bottom-left.
+    // The page pixels of the overlay's corners: top-left, top-right, bottom-right, bottom-left.
     corners: () => {
       if (!ar) return null;
       return [[0, 0], [1, 0], [1, 1], [0, 1]].map(([u, v]) => {
@@ -526,6 +625,11 @@ function createDebug() {
         return [+x.toFixed(1), +y.toFixed(1)];
       });
     },
+    // For tools/motion.mjs: a note of every other frame from here on, and the notes so far.
+    record: (on) => {
+      recording = on ? { canvas: document.createElement('canvas'), count: 0, samples: [] } : null;
+    },
+    samples: () => recording?.samples.splice(0) ?? [],
   };
 
   return {
@@ -544,6 +648,7 @@ function createDebug() {
       panel.textContent = `${s.phase} tracking=${s.tracking} music=${s.music} fps=${fps}\n`
         + `video ${JSON.stringify(s.video)}\noverlay ${JSON.stringify(s.overlay)}\naudio ${JSON.stringify(s.audio)}\n`
         + `button ${JSON.stringify(s.playButton)}\nlyrics #${s.lineIndex} ${JSON.stringify((s.line ?? '').trim())}\n`
+        + `picture ${JSON.stringify(s.sync)}\n`
         + `events ${s.audioEvents.join(' ')}\n`
         + (Object.keys(s.faults).length ? `faults ${JSON.stringify(s.faults)}\n` : '')
         + warnings.join('\n');

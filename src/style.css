@@ -101,23 +101,34 @@ svg { fill: currentColor; }
 }
 @keyframes spin { to { transform: rotate(1turn); } }
 
-/* ---- play button, pinned to a spot on the print */
+/* ---- play button, pinned to the QR code on the print ----
+   The button is drawn 64px wide and then scaled to the size the QR code has on screen, so it
+   never covers more of the print than the code does. #play-spot is the anchor: it moves, while
+   the button inside it only changes size. The label sits outside the button so that it keeps
+   its own size. */
+#play-spot { position: fixed; left: 0; top: 0; width: 0; height: 0; will-change: transform; }
 #play {
-  position: fixed; left: 0; top: 0; width: 68px; height: 68px; margin: 0;
+  position: absolute; left: 0; top: 0; width: 64px; height: 64px; margin: 0; padding: 0;
+  transform: translate(-50%, -50%) scale(var(--scale, 0.5));
   display: grid; place-items: center; border: 0; border-radius: 50%;
-  background: rgba(251, 245, 232, 0.94); color: var(--accent);
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4), 0 0 0 3px var(--ink);
-  will-change: transform;
+  background: rgba(251, 245, 232, 0.96); color: var(--accent);
+  box-shadow: 0 0 0 3px var(--ink), 0 4px 12px rgba(0, 0, 0, 0.35);
 }
 #play svg { width: 42%; height: 42%; }
 #play .icon-play { margin-left: 3px; }
+/* A fingertip-sized area to tap, even when the print is far and the button is small. */
+#play::before {
+  content: ""; position: absolute; left: 50%; top: 50%; border-radius: 50%;
+  width: max(64px, calc(44px / var(--scale, 0.5))); height: max(64px, calc(44px / var(--scale, 0.5)));
+  transform: translate(-50%, -50%);
+}
 #play::after {
-  content: ""; position: absolute; inset: -9px; border-radius: 50%;
+  content: ""; position: absolute; inset: -6px; border-radius: 50%;
   border: 3px solid rgba(251, 245, 232, 0.8); animation: pulse 2.2s ease-out infinite;
 }
-@keyframes pulse { from { transform: scale(0.82); opacity: 0.95; } to { transform: scale(1.55); opacity: 0; } }
+@keyframes pulse { from { transform: scale(0.9); opacity: 0.95; } to { transform: scale(1.25); opacity: 0; } }
 #play-hint {
-  position: absolute; top: calc(100% + 16px); left: 50%; transform: translateX(-50%);
+  position: absolute; top: var(--below, 42px); left: 0; transform: translateX(calc(-50% + var(--nudge, 0px)));
   padding: 5px 10px; border-radius: 999px; white-space: nowrap;
   background: rgba(29, 24, 19, 0.78); color: var(--paper-light); font-size: 13px;
 }

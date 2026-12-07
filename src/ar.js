@@ -78,5 +78,7 @@ export async function startAR({ container, targetSrc, tracking = {}, onFound, on
     aspect: height / width,
     toScreen,
     stop: stopAR,
+    video: mindar.video, // the camera, as the page shows it
+    controller: mindar.controller,
   };
 }

@@ -28,11 +28,13 @@
       <p id="hint-text"></p>
     </div>
 
-    <button id="play" class="hidden" type="button" aria-label="Tocar música">
-      <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 5.2v13.6L19.5 12z"/></svg>
-      <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3.6v14H7zM13.4 5H17v14h-3.6z"/></svg>
+    <div id="play-spot" class="hidden">
+      <button id="play" type="button" aria-label="Tocar música">
+        <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 5.2v13.6L19.5 12z"/></svg>
+        <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3.6v14H7zM13.4 5H17v14h-3.6z"/></svg>
+      </button>
       <span id="play-hint">Toque para ouvir</span>
-    </button>
+    </div>
 
     <section id="lyrics" class="hidden" aria-label="Letra da música">
       <button id="toggle" type="button" aria-label="Tocar música">
